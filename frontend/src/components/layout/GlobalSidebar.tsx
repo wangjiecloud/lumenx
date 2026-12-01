@@ -1,6 +1,6 @@
 "use client";
 
-import { LayoutGrid, Layers, Wand2, Settings, FileText, ListChecks } from "lucide-react";
+import { LayoutGrid, Settings, ListChecks } from "lucide-react";
 import { useTranslations } from "next-intl";
 import clsx from "clsx";
 import LumenXBranding from "./LumenXBranding";
@@ -17,9 +17,6 @@ interface GlobalSidebarProps {
 // the desktop GlobalSidebar (below) and the mobile BottomTabBar (md:hidden).
 export const GLOBAL_NAV_ITEMS: { id: GlobalTab; icon: typeof LayoutGrid; hash: string }[] = [
   { id: "workspace", icon: LayoutGrid, hash: "#/" },
-  { id: "library", icon: Layers, hash: "#/library" },
-  { id: "editor", icon: FileText, hash: "#/studio/editor" },
-  { id: "playground", icon: Wand2, hash: "#/playground" },
   { id: "tasks", icon: ListChecks, hash: "#/tasks" },
   { id: "settings", icon: Settings, hash: "#/settings" },
 ];

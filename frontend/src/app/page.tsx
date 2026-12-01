@@ -29,6 +29,7 @@ const AssetLibraryPage = dynamic(() => import("@/components/library/AssetLibrary
 const PlaygroundPage = dynamic(() => import("@/components/modules/playground/PlaygroundPage"), { ssr: false });
 const TaskManagementPage = dynamic(() => import("@/components/tasks/TaskManagementPage"), { ssr: false });
 const ScriptEditorShell = dynamic(() => import("@/components/modules/ScriptEditor/ScriptEditorShell"), { ssr: false });
+const ExtractionWorkbench = dynamic(() => import("@/components/extraction/ExtractionWorkbench"), { ssr: false });
 
 // ── Create Series Dialog ──
 function CreateSeriesDialog({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
@@ -748,6 +749,10 @@ export default function Home() {
       return <ScriptEditorShell mode="embedded" projectId={projectId} />;
     }
 
+    if (currentView === 'home') {
+      return <ExtractionWorkbench onImportNovel={() => setIsImportDialogOpen(true)} />;
+    }
+
     // Workspace view — Line B skeleton
     const wsAllProjects: Project[] = [...Object.values(seriesEpisodes).flat(), ...standaloneProjects];
     const wsStatusCounts: Record<"all" | DerivedStatus, number> = {
@@ -1157,7 +1162,11 @@ export default function Home() {
       <ImportFileDialog
         isOpen={isImportDialogOpen}
         onClose={() => setIsImportDialogOpen(false)}
-        onSuccess={() => fetchSeriesList()}
+        onSuccess={(result: any) => {
+          fetchSeriesList();
+          const sid = result?.series_id ?? result?.id;
+          if (sid) window.location.hash = `#/series/${sid}`;
+        }}
       />
 
       {/* Tauri native menu event listener */}

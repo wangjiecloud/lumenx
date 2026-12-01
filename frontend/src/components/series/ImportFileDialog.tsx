@@ -117,7 +117,7 @@ export default function ImportFileDialog({ isOpen, onClose, onSuccess }: ImportF
         setIsAnalyzing(true);
         setError(null);
         try {
-            const result = await api.importFilePreview(file, suggestedEpisodes);
+            const result = await api.importFilePreview(file, 1, false);
             setPreviewResult(result);
             setStep(2);
         } catch (err: any) {
@@ -310,19 +310,9 @@ export default function ImportFileDialog({ isOpen, onClose, onSuccess }: ImportF
                                         />
                                     </div>
 
-                                    {/* Suggested Episodes */}
-                                    <div>
-                                        <label className="block text-sm font-medium text-text-secondary mb-2">
-                                            {t("suggestedEpisodes")}
-                                        </label>
-                                        <input
-                                            type="number"
-                                            value={suggestedEpisodes}
-                                            onChange={(e) => setSuggestedEpisodes(Math.max(1, parseInt(e.target.value) || 1))}
-                                            min={1}
-                                            max={50}
-                                            className="glass-input w-24"
-                                        />
+                                    {/* One file = one episode (no splitting) */}
+                                    <div className="text-sm text-text-secondary">
+                                        整个文件将作为 <span className="text-foreground font-medium">1 集</span> 导入，不做切分。
                                     </div>
 
                                     {/* Action Button */}
@@ -352,7 +342,7 @@ export default function ImportFileDialog({ isOpen, onClose, onSuccess }: ImportF
                             {step === 2 && previewResult && (
                                 <div className="space-y-4">
                                     <p className="text-text-secondary text-sm">
-                                        {t("previewHint", { count: previewResult.episodes.length })}
+                                        整个文件将作为 1 集导入，请确认：
                                     </p>
 
                                     {/* Episodes List */}
