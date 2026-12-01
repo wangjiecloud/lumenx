@@ -22,7 +22,7 @@ import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Sparkles, Loader2, Check, RefreshCw, Wand2, Palette, Star, Trash2 } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { api } from "@/lib/api";
+import { api, crudApi } from "@/lib/api";
 import { useProjectStore, IMAGE_MODELS } from "@/store/projectStore";
 import { toast } from "@/store/toastStore";
 import { getAssetUrl } from "@/lib/utils";
@@ -498,6 +498,60 @@ export default function CastWorkbenchModal({ isOpen, kind, entityId, onClose }: 
         }
     };
 
+    const mergeCandidates = (() => {
+        const pool = kind === "character"
+            ? currentProject?.characters
+            : kind === "scene"
+                ? currentProject?.scenes
+                : currentProject?.props;
+        return (pool as any[] | undefined)?.filter(
+            (a: any) => a.id !== entity?.id && a.source === "series",
+        ) ?? [];
+    })();
+
+    const handleMergeInto = async (targetId: string) => {
+        if (!entity || !currentProject?.series_id || !targetId) return;
+        const target = mergeCandidates.find((a: any) => a.id === targetId);
+        if (!confirm(t("confirmMergeAsset", { name: target?.name || "" }))) return;
+        try {
+            await api.mergeSeriesAssets(
+                currentProject.series_id, entity.id, targetId, kind,
+            );
+            const fresh = await api.getProject(currentProject.id);
+            updateProject(currentProject.id, fresh);
+            toast.success(t("mergeSuccess"));
+            onClose();
+        } catch (err: any) {
+            const detail = err?.response?.data?.detail || err?.message || "merge failed";
+            toast.error(t("mergeFailed"), { body: String(detail) });
+        }
+    };
+
+    const handleDeleteAsset = async () => {
+        if (!entity || !currentProject) return;
+        if (!confirm(t("confirmDeleteAsset"))) return;
+        try {
+            const source = (entity as any).source;
+            if (source === "series" && currentProject.series_id) {
+                await api.seriesDeleteAsset(currentProject.series_id, entity.id, kind);
+            } else if (source === "global") {
+                await api.deleteLibraryAsset(kind, entity.id);
+            } else if (kind === "character") {
+                await crudApi.deleteCharacter(currentProject.id, entity.id);
+            } else if (kind === "scene") {
+                await crudApi.deleteScene(currentProject.id, entity.id);
+            } else {
+                await crudApi.deleteProp(currentProject.id, entity.id);
+            }
+            const fresh = await api.getProject(currentProject.id);
+            updateProject(currentProject.id, fresh);
+            onClose();
+        } catch (err: any) {
+            const detail = err?.response?.data?.detail || err?.message || "delete failed";
+            toast.error(t("toastDeleteErr"), { body: String(detail) });
+        }
+    };
+
     const filteredVariants = galleryFilter === "favorited"
         ? variants.filter(v => v.is_favorited)
         : variants;
@@ -557,9 +611,32 @@ export default function CastWorkbenchModal({ isOpen, kind, entityId, onClose }: 
                                 <h2 className="text-display font-medium text-foreground truncate">{entity.name}</h2>
                             </div>
                         </div>
-                        <button onClick={onClose} aria-label={t("close")} className="p-1.5 rounded-lg hover:bg-hover-bg text-text-muted hover:text-foreground transition-colors">
-                            <X size={15} />
-                        </button>
+                        <div className="flex items-center gap-1">
+                            {currentProject?.series_id && mergeCandidates.length > 0 && (
+                                <select
+                                    value=""
+                                    onChange={(e) => handleMergeInto(e.target.value)}
+                                    className="max-w-[180px] rounded-lg border border-glass-border bg-surface px-2 py-1 text-[0.6875rem] text-text-secondary outline-none"
+                                    title={t("mergeInto")}
+                                >
+                                    <option value="">{t("mergeInto")}</option>
+                                    {mergeCandidates.map((a: any) => (
+                                        <option key={a.id} value={a.id}>{a.name}</option>
+                                    ))}
+                                </select>
+                            )}
+                            <button
+                                onClick={handleDeleteAsset}
+                                title={t("deleteAsset")}
+                                aria-label={t("deleteAsset")}
+                                className="p-1.5 rounded-lg text-red-300/80 hover:bg-red-500/10 hover:text-red-300 transition-colors"
+                            >
+                                <Trash2 size={15} />
+                            </button>
+                            <button onClick={onClose} aria-label={t("close")} className="p-1.5 rounded-lg hover:bg-hover-bg text-text-muted hover:text-foreground transition-colors">
+                                <X size={15} />
+                            </button>
+                        </div>
                     </header>
 
                     {/* Body: context (left) + prompt editor (center) + variants gallery (right) */}

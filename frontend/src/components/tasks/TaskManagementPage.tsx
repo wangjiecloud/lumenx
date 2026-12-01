@@ -108,6 +108,8 @@ export default function TaskManagementPage() {
         return t("kindVideo");
       case "motion_ref":
         return t("kindMotionRef");
+      case "extraction":
+        return t("kindExtraction");
       default:
         return kind;
     }
@@ -209,7 +211,12 @@ export default function TaskManagementPage() {
                     </p>
                   )}
 
-                  {isActive && (
+                  {isActive && task.kind === "extraction" && (
+                    <p className="mt-3 text-[0.6875rem] text-text-muted">
+                      {t("extractionNoControl")}
+                    </p>
+                  )}
+                  {isActive && task.kind !== "extraction" && (
                     <div className="mt-3 flex items-center gap-2">
                       {task.status === "paused" || task.pause_requested ? (
                         <button

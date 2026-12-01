@@ -287,12 +287,25 @@ class StoryboardGenerator:
                     model_name=model_name,
                 )
 
+                # First-appearance calligraphy name plates (not subtitles).
+                try:
+                    from .asset_labels import overlay_image_labels
+
+                    overlay_image_labels(
+                        output_path, getattr(frame, "asset_labels", []) or []
+                    )
+                except Exception:
+                    pass
+
                 # Store relative path for frontend serving
                 rel_path = os.path.relpath(output_path, "output")
 
                 # Create Variant
                 variant = ImageVariant(
-                    id=variant_id, url=rel_path, prompt=generation_prompt, created_at=time.time()
+                    id=variant_id,
+                    url=rel_path,
+                    prompt=generation_prompt,
+                    created_at=time.time(),
                 )
                 frame.rendered_image_asset.variants.append(variant)
 

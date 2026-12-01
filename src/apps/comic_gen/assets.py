@@ -83,11 +83,15 @@ class AssetGenerator:
 
     def _generate_with_qa(self, prompt, output_path, expectation, **gen_kwargs):
         """Generate an image, then run VLM QA; optionally regenerate with fix terms."""
-        from .image_qa import auto_qa_enabled, auto_qa_regen_enabled, verify_image
+        from .image_qa import (
+            auto_qa_characters_regen_enabled,
+            auto_qa_enabled,
+            verify_image,
+        )
 
         style_ref_paths = gen_kwargs.pop("style_ref_paths", None)
         negative = gen_kwargs.get("negative_prompt") or ""
-        attempts = 2 if auto_qa_regen_enabled() else 1
+        attempts = 2 if auto_qa_characters_regen_enabled() else 1
         image_path = None
         for attempt in range(attempts):
             gen_kwargs["negative_prompt"] = negative
@@ -98,7 +102,12 @@ class AssetGenerator:
             )
             if not auto_qa_enabled():
                 break
-            verdict = verify_image(output_path, expectation, kind="character")
+            verdict = verify_image(
+                output_path,
+                expectation
+                + "。必须是单人、完整全身、3D 国漫写实风格；不能是 Q 版/chibi、大头小身、双人拼图/多格、半身胸像或带装饰边框。",
+                kind="character",
+            )
             if not verdict or verdict.get("ok"):
                 break
             logger.warning("Character QA issues: %s", verdict.get("issues"))
@@ -584,7 +593,11 @@ class AssetGenerator:
                 clothing_negative,
                 disposition_negative,
                 role_negative,
-                "multiple people, two people, group, crowd, duplicate, clone, split screen",
+                "multiple people, two people, group, crowd, duplicate, clone, split screen, "
+                "Q version, chibi, super deformed, big head small body, doll, cartoon, "
+                "2D anime, cel shading, flat illustration, multiple panels, diptych, "
+                "split image, two portraits, two heads, character sheet, bust portrait, "
+                "half body, decorative frame, border",
                 extra_negative,
                 negative_prompt,
             )
@@ -718,6 +731,9 @@ class AssetGenerator:
                             "multiple panels, collage, split screen, character sheet, "
                             "grid of faces, two figures, front and back view, "
                             "multiple views, turnaround, duplicate person, "
+                            "Q version, chibi, super deformed, big head small body, "
+                            "doll, cartoon, 2D anime, cel shading, flat illustration, "
+                            "bust portrait, half body, decorative frame, "
                             "modern suit, tunic suit, uniform, jeans, "
                             "text, watermark, signature, border",
                             crop_negative,
@@ -1414,6 +1430,7 @@ class AssetGenerator:
         model_name: str = None,
         size: str = None,
         reference_image_paths: list = None,
+        location_reference_paths: list = None,
     ) -> Scene:
         """Generates a scene reference image."""
         scene.status = GenerationStatus.PROCESSING
@@ -1451,6 +1468,11 @@ class AssetGenerator:
             f"empty ancient Chinese landscape, no people, no humans, no characters, "
             f"no portraits, no figures. {scene.prompt_en or 'ancient Chinese xianxia environment'}. "
             f"{scene_style}, no modern elements, cinematic lighting, detailed environment, best quality."
+            + (
+                f" Same location group: {scene.location_group}."
+                if scene.location_group
+                else ""
+            )
         )
         negative_prompt = ", ".join(
             p
@@ -1504,7 +1526,13 @@ class AssetGenerator:
             prompt = (
                 f"Cinematic 3D donghua environment, "
                 f"{desc or 'ancient Chinese xianxia environment'}, {scale}, "
-                f"{(positive_prompt or '')[:120]}, "
+                + (
+                    f"same location group: {scene.location_group}, "
+                    "consistent architecture, signage and colors, "
+                    if scene.location_group
+                    else ""
+                )
+                + f"{(positive_prompt or '')[:120]}, "
                 "empty ancient Chinese xianxia landscape, no people, no characters, "
                 "ancient Chinese architecture, detailed, cinematic lighting"
             )
@@ -1513,6 +1541,10 @@ class AssetGenerator:
                 "character, figure, modern road, cars, power lines, text, watermark, "
                 f"2D, illustration, anime, {scale_negative}"
             )
+
+        all_refs = list(location_reference_paths or []) + list(
+            reference_image_paths or []
+        )
 
         try:
             for _ in range(batch_size):
@@ -1532,11 +1564,7 @@ class AssetGenerator:
                         negative_prompt=gen_negative,
                         model_name=model_name,
                         size=effective_size,
-                        **(
-                            {"ref_image_paths": reference_image_paths}
-                            if reference_image_paths
-                            else {}
-                        ),
+                        **({"ref_image_paths": all_refs} if all_refs else {}),
                     )
                     if not auto_qa_enabled():
                         break
@@ -1624,7 +1652,7 @@ class AssetGenerator:
 
         prompt = (
             f"{positive_prompt}, ancient Chinese historical setting, no modern elements, "
-            f"Prop Design: {(prop.prompt_en or 'ancient Chinese prop')}. Isolated on white background, "
+            f"Prop Design: {(prop.object_prompt_en or prop.prompt_en or 'ancient Chinese prop')}. Isolated on white background, "
             "high quality, detailed."
         )
         negative_prompt = ", ".join(
@@ -1645,9 +1673,33 @@ class AssetGenerator:
         except Exception:
             local_image = False
         if local_image:
-            desc = (prop.prompt_en or "")[:180]
+            desc = (prop.object_prompt_en or prop.prompt_en or "")[:180]
             blob = f"{prop.name} {prop.description or ''} {desc}"
             name = prop.name or ""
+            asset_kind = (prop.asset_kind or "").strip()
+            object_count = max(1, int(prop.object_count or 1))
+            kind_en_map = {
+                "武器": "weapon",
+                "家具": "furniture",
+                "容器": "container",
+                "书籍": "book",
+                "药物": "medicine",
+                "食物": "food",
+                "交通工具": "vehicle",
+                "衣物": "clothing",
+                "工具": "tool",
+            }
+            kind_en = kind_en_map.get(asset_kind, "")
+            kind_negative = ""
+            if asset_kind:
+                if asset_kind not in ("容器", "瓶"):
+                    kind_negative += "jar, bottle, container, pot, "
+                if asset_kind != "家具":
+                    kind_negative += "bed, table, chair, furniture, "
+                if asset_kind != "武器":
+                    kind_negative += "sword, weapon, blade, "
+                if asset_kind != "书籍":
+                    kind_negative += "book, stack of books, "
             if any(k in name for k in ("马车", "车", "轿", "船", "舟", "辇")):
                 type_anchor = (
                     "one complete ancient Chinese horse carriage, black lacquered "
@@ -1684,20 +1736,110 @@ class AssetGenerator:
                     "bell, urn, gourd, display shelf"
                 )
                 main_desc = type_anchor
+            elif any(k in name for k in ("棉被", "被子", "被褥", "毯")):
+                type_anchor = (
+                    "one folded ancient Chinese cotton quilt, yellowed worn fabric, "
+                    "fabric only, no bed, no furniture"
+                )
+                type_negative = (
+                    "bed, wooden bed, pillow, furniture, room, scene, person, "
+                    "multiple quilts, grid"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("书", "经", "诀", "功", "籍", "卷")):
+                type_anchor = (
+                    "one single closed ancient Chinese book or scroll, one volume only, "
+                    "cover visible, no stack, no open pages"
+                )
+                type_negative = (
+                    "stack of books, multiple books, open book, scattered pages, "
+                    "library, grid, panels"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("瓶", "葫芦")):
+                type_anchor = (
+                    "one single small ancient Chinese bottle or vase, one only"
+                )
+                type_negative = (
+                    "two bottles, pair, set, multiple containers, collection"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("药草", "草药")):
+                type_anchor = (
+                    "one bundle of medicinal herbs, green leaves and roots, "
+                    "plant material only, no jar, no bottle, no container"
+                )
+                type_negative = (
+                    "jar, bottle, container, packet, pills, multiple plants, "
+                    "garden, grid, set, collection"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("药物", "丹药", "伤药", "珍贵药物", "药")):
+                type_anchor = (
+                    "one precious ancient Chinese medicine, a small pile of dried "
+                    "herbs with a few pills on paper, no ceramic jar, no bottle, "
+                    "no container"
+                )
+                type_negative = (
+                    "jar, bottle, container, packet, many jars, assortment, set, "
+                    "collection, grid"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("剑", "刀", "枪")):
+                type_anchor = (
+                    "one single ancient Chinese sword or blade, one weapon only, "
+                    "no person, no hand, no warrior"
+                )
+                type_negative = (
+                    "person, hand, warrior, armor, figure, multiple swords, "
+                    "three swords, collection, rack, set"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("银", "铜板", "铜钱", "金锭")):
+                type_anchor = (
+                    "one single ancient Chinese silver ingot or coin, one piece only"
+                )
+                type_negative = (
+                    "pile of coins, many ingots, stack, group, multiple pieces"
+                )
+                main_desc = type_anchor
+            elif any(k in name for k in ("绳",)):
+                type_anchor = "one single coiled rope, one bundle only"
+                type_negative = "multiple ropes, several coils, pile, grid, set"
+                main_desc = type_anchor
+            elif any(k in name for k in ("柴",)):
+                type_anchor = (
+                    "one bundle of dry firewood tied with rough rope, straight branches "
+                    "and bark, one bundle only, not a wreath, not a nest, not a ring"
+                )
+                type_negative = (
+                    "wreath, nest, ring, circular, four panels, multiple bundles, grid"
+                )
+                main_desc = type_anchor
             else:
                 type_anchor = ""
                 type_negative = ""
-                main_desc = desc or "ancient Chinese prop"
+                main_desc = (
+                    f"one single {kind_en}, {desc}"
+                    if kind_en and desc
+                    else desc
+                    or (f"one single {kind_en}" if kind_en else "ancient Chinese prop")
+                )
+            if object_count > 1:
+                main_desc = f"{main_desc}, exactly {object_count} objects"
             prompt = (
-                "Chinese 3D donghua prop design, single isolated object, "
-                f"{main_desc}, ancient Chinese, {(positive_prompt or '')[:140]}, "
-                "centered, full object in frame, white background, detailed, no people"
+                "Chinese 3D donghua style, product photo of exactly one single object, "
+                f"one item only, {main_desc}, ancient Chinese, "
+                f"{(positive_prompt or '')[:120]}, centered, fills frame, "
+                "full object visible, plain white background, no people"
             )
             negative_prompt = (
+                "multiple objects, two objects, three objects, collection, set, group, "
+                "grid, collage, contact sheet, design sheet, concept sheet, product "
+                "lineup, multiple views, four panels, several items, duplicate, "
                 "modern object, plastic, electric, 21st century, urban, "
-                "multiple objects, duplicate, people, person, hands, character, "
-                f"text, watermark, 2D, illustration, anime, blurry, low quality, "
-                f"{type_negative}"
+                "people, person, hands, character, text, watermark, "
+                f"2D, illustration, anime, blurry, low quality, {kind_negative}, {type_negative}"
             )
 
         try:
@@ -1720,6 +1862,45 @@ class AssetGenerator:
                         else {}
                     ),
                 )
+
+                try:
+                    from .image_qa import (
+                        auto_qa_assets_regen_enabled,
+                        auto_qa_enabled,
+                        verify_image,
+                    )
+
+                    if auto_qa_enabled():
+                        verdict = verify_image(
+                            image_path,
+                            f"道具「{prop.name}」：必须只有一个物体；不能有人物、手、床、家具、罐子、文字或水印；物体类型必须匹配名称。",
+                            "prop",
+                        )
+                        if (
+                            verdict
+                            and not verdict.get("ok")
+                            and auto_qa_assets_regen_enabled()
+                        ):
+                            fix = str(verdict.get("fix_terms") or "")
+                            logger.info(
+                                "Prop QA failed (%s); regenerating with: %s",
+                                prop.name,
+                                fix,
+                            )
+                            image_path, _ = self._get_model_for(model_name).generate(
+                                prompt,
+                                output_path,
+                                negative_prompt=f"{negative_prompt}, {fix}",
+                                model_name=model_name,
+                                size=effective_size,
+                                **(
+                                    {"ref_image_paths": reference_image_paths}
+                                    if reference_image_paths
+                                    else {}
+                                ),
+                            )
+                except Exception as exc:
+                    logger.warning("Prop QA failed to run: %s", exc)
 
                 rel_path = os.path.relpath(output_path, "output")
 

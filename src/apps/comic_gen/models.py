@@ -164,6 +164,11 @@ class ImageVariant(BaseModel):
         None,
         description="Upload type if is_uploaded_source: full_body/head_shot/three_views/image",
     )
+    # Provenance for video-extracted character references: which episode/话 this
+    # frame came from. Used for "按集锁参考" (per-episode consistent look).
+    episode: Optional[str] = Field(
+        None, description="Source episode/话 label for extracted reference frames"
+    )
 
 
 # Maximum variants to keep per asset (excluding favorited ones)
@@ -360,6 +365,10 @@ class Character(BaseModel):
         None,
         description="长期气质/面相倾向：和蔼 | 温和 | 刚正 | 威严 | 阴险 | 冷酷 | 狡黠 | 木讷 | 普通",
     )
+    stage: Optional[str] = Field(
+        None,
+        description="角色阶段/造型：少年 | 青年 | 成年 | 老年 | 特殊造型（同 persona 的不同阶段不合并）",
+    )
     prompt_en: str = Field(
         "", description="English image-generation prompt (bilingual asset)"
     )
@@ -507,6 +516,13 @@ class Scene(BaseModel):
     prompt_en: str = Field(
         "", description="English image-generation prompt (bilingual asset)"
     )
+    location_group: Optional[str] = Field(
+        None,
+        description="同一地点的分组名（如 春香酒楼：酒楼/酒楼前/后院 共用）",
+    )
+    context: Optional[str] = Field(
+        None, description="剧本中的使用语境，仅用于理解，不进入图像 prompt"
+    )
     visual_weight: int = Field(3, description="Visual importance weight (1-5)")
     time_of_day: Optional[str] = Field(
         None, description="Time of day (e.g. Night, Day)"
@@ -546,6 +562,21 @@ class Prop(BaseModel):
     prompt_en: str = Field(
         "", description="English image-generation prompt (bilingual asset)"
     )
+    object_prompt_en: str = Field(
+        "",
+        description="只描述物体本身的英文 prompt；不含人物/房间/使用场景",
+    )
+    context: Optional[str] = Field(
+        None, description="剧本中的使用语境，仅用于理解，不进入图像 prompt"
+    )
+    asset_kind: Optional[str] = Field(
+        None,
+        description="物体类型：武器 | 家具 | 容器 | 书籍 | 药物 | 食物 | 交通工具 | 衣物 | 工具 | 其他",
+    )
+    object_count: Optional[int] = Field(1, description="资产应表现的物体数量，默认 1")
+    material: Optional[str] = Field(None, description="主要材质")
+    color: Optional[str] = Field(None, description="主色/配色")
+    scale: Optional[str] = Field(None, description="尺寸/体量（如 半人高、巴掌大）")
     video_url: Optional[str] = None
     audio_url: Optional[str] = None
     sfx_url: Optional[str] = None
@@ -582,6 +613,10 @@ class StoryboardFrame(BaseModel):
     )
     prop_ids: List[str] = Field(
         default_factory=list, description="List of Prop IDs present in the frame"
+    )
+    asset_labels: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="首次出现的资产名牌（name/type），用于分镜/视频书法标注",
     )
 
     # Legacy fields (kept for compatibility)

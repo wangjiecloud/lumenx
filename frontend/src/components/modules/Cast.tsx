@@ -191,11 +191,23 @@ export default function Cast() {
         return (pool as any[] | undefined)?.find((e: any) => e.id === item.id)?.source;
     };
 
+    const entityLocked = (item: CastItem): boolean => {
+        const pool = item.kind === "character"
+            ? currentProject?.characters
+            : item.kind === "scene"
+                ? currentProject?.scenes
+                : currentProject?.props;
+        return Boolean((pool as any[] | undefined)?.find((e: any) => e.id === item.id)?.locked);
+    };
+
     const handleGenerateMissing = async () => {
         if (!currentProject || batchBusy) return;
         const targets = missingCast.map((item) => ({ item, source: entitySource(item) }));
-        const local = targets.filter((t) => t.source !== "global");
-        const globalCount = targets.length - local.length;
+        const unlocked = targets.filter((t) => !entityLocked(t.item));
+        const lockedCount = targets.length - unlocked.length;
+        const local = unlocked.filter((t) => t.source !== "global");
+        const globalCount = unlocked.length - local.length;
+        if (lockedCount > 0) toast.info(t("batchSkipLocked", { count: lockedCount }));
         if (local.length === 0) {
             toast.info(t("batchNone"));
             return;

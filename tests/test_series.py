@@ -19,6 +19,7 @@ from src.apps.comic_gen.models import (
     ModelSettings,
     GlobalAssetLibrary,
     ImageVariant,
+    ImageAsset,
 )
 from src.apps.comic_gen.pipeline import (
     ComicGenPipeline,
@@ -336,6 +337,38 @@ class TestMergeSharedAssets:
         chars = pipeline.scripts[episode.id].characters
         assert len(chars) == 1
         assert chars[0].reference_sheet.image_variants[0].url == "uploads/nangong.png"
+
+
+class TestStageAwareKeys:
+    def test_stage_entries_do_not_collapse(self, pipeline):
+        youth = _make_character("韩立（少年）")
+        youth.stage = "少年"
+        adult = _make_character("韩立（成年）")
+        adult.stage = "成年"
+        assert not (pipeline._entity_keys(youth) & pipeline._entity_keys(adult))
+
+    def test_parsed_name_matches_staged_entry(self, pipeline):
+        parsed = _make_character("韩立")
+        parsed.stage = "少年"
+        asset = _make_character("韩立（少年）")
+        asset.stage = "少年"
+        assert pipeline._entity_keys(parsed) & pipeline._entity_keys(asset)
+
+
+class TestLocationReference:
+    def test_same_location_group_uses_canonical_image(self, pipeline, tmp_path):
+        f = tmp_path / "tavern.png"
+        f.write_bytes(b"x")
+        base = _make_scene("春香酒楼")
+        base.location_group = "春香酒楼"
+        base.image_asset = ImageAsset(
+            variants=[ImageVariant(id="v", url=str(f))], selected_id="v"
+        )
+        view = _make_scene("春香酒楼前")
+        view.location_group = "春香酒楼"
+
+        refs = pipeline.collect_location_reference_paths(view, [[base]])
+        assert refs == [str(f)]
 
 
 class TestStyleReferenceSelection:

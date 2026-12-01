@@ -31,7 +31,55 @@ LITELLM_DEFAULT_API_KEY = "placeholder"
 LITELLM_DEFAULT_MODEL = "deepseek-v4.1-flash"
 # 网关在远端（高延迟 ~600ms），且默认模型是 reasoning 模型，超时要放宽
 LITELLM_TIMEOUT_SECONDS = 300.0
-LITELLM_MAX_RETRIES = 2
+# 不在 SDK 层盲目重试：首轮 reasoning 失败后由 _litellm_chat 立刻切换
+# no-thinking 再试一次，避免 300s 超时被 SDK 重复放大成十几分钟。
+LITELLM_MAX_RETRIES = 0
+# reasoning 首轮的超时（比兜底短），失败后尽快降级。
+LITELLM_THINKING_TIMEOUT_SECONDS = 120.0
+# reasoning 模型的推理 token 计入 completion，输出硬上限可阻止长推理把请求
+# 拖到网关超时/500。可用 LITELLM_MAX_TOKENS 覆盖。
+LITELLM_DEFAULT_MAX_TOKENS = 8192
+LITELLM_DEFAULT_REASONING_EFFORT = "high"
+
+# 这些状态/异常表示“推理太长把请求拖垮了”，值得降级到 no-thinking 重试。
+_RETRYABLE_REASONING_STATUS = frozenset(
+    {408, 409, 429, 500, 502, 503, 504, 520, 522, 524, 529}
+)
+_RETRYABLE_REASONING_ERROR_NAMES = frozenset(
+    {
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "ServiceUnavailableError",
+        "TimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "ReadError",
+        "RemoteProtocolError",
+    }
+)
+
+
+def _is_reasoning_failure(exc: Exception) -> bool:
+    """True when *exc* looks like a gateway timeout/5xx worth retrying without thinking."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status in _RETRYABLE_REASONING_STATUS:
+        return True
+    if type(exc).__name__ in _RETRYABLE_REASONING_ERROR_NAMES:
+        return True
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in (
+            "timeout",
+            "timed out",
+            "overloaded",
+            " 500",
+            " 502",
+            " 503",
+            " 504",
+        )
+    )
 
 
 class LLMAdapter:
@@ -52,6 +100,60 @@ class LLMAdapter:
 
     def _litellm_base_url(self) -> str:
         return (os.getenv("LITELLM_BASE_URL") or LITELLM_DEFAULT_BASE_URL).rstrip("/")
+
+    def _litellm_max_tokens(self) -> int:
+        try:
+            return int(os.getenv("LITELLM_MAX_TOKENS") or LITELLM_DEFAULT_MAX_TOKENS)
+        except ValueError:
+            return LITELLM_DEFAULT_MAX_TOKENS
+
+    def _litellm_thinking_enabled(self) -> bool:
+        value = (os.getenv("LITELLM_ENABLE_THINKING") or "1").strip().lower()
+        return value not in ("0", "false", "no", "off")
+
+    def _litellm_reasoning_effort(self) -> str:
+        return (
+            os.getenv("LITELLM_REASONING_EFFORT") or ""
+        ).strip() or LITELLM_DEFAULT_REASONING_EFFORT
+
+    def _litellm_fallback_enabled(self) -> bool:
+        value = (os.getenv("LITELLM_THINKING_FALLBACK") or "1").strip().lower()
+        return value not in ("0", "false", "no", "off")
+
+    @staticmethod
+    def _without_thinking(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        request = dict(kwargs)
+        request.pop("reasoning_effort", None)
+        extra_body = dict(request.get("extra_body") or {})
+        extra_body["chat_template_kwargs"] = {"enable_thinking": False}
+        request["extra_body"] = extra_body
+        return request
+
+    def _litellm_chat(self, client, kwargs: Dict[str, Any]) -> str:
+        """Send with high-effort thinking first; fall back to no-thinking on timeout/5xx.
+
+        Every request carries its own full ``messages``, so the downgrade is
+        scoped to this one call and never mutates the conversation history.
+        """
+        if not self._litellm_thinking_enabled():
+            response = client.chat.completions.create(**self._without_thinking(kwargs))
+            return response.choices[0].message.content
+
+        request = dict(kwargs)
+        request["reasoning_effort"] = self._litellm_reasoning_effort()
+        try:
+            response = client.chat.completions.create(
+                timeout=LITELLM_THINKING_TIMEOUT_SECONDS, **request
+            )
+            return response.choices[0].message.content
+        except Exception as exc:
+            if not self._litellm_fallback_enabled() or not _is_reasoning_failure(exc):
+                raise
+            logger.warning(
+                "LiteLLM thinking request failed (%s); retrying without thinking", exc
+            )
+            response = client.chat.completions.create(**self._without_thinking(kwargs))
+            return response.choices[0].message.content
 
     def _get_client(self):
         """Get or create the OpenAI-compatible client (lazy, cached)."""
@@ -180,13 +282,16 @@ class LLMAdapter:
         }
         if response_format:
             kwargs["response_format"] = response_format
+        if self.provider == "litellm":
+            kwargs["max_tokens"] = self._litellm_max_tokens()
+            try:
+                return self._litellm_chat(client, kwargs)
+            except Exception as e:
+                raise RuntimeError(f"LiteLLM API error: {e}") from e
 
         try:
             response = client.chat.completions.create(**kwargs)
             return response.choices[0].message.content
         except Exception as e:
-            provider_label = {
-                "litellm": "LiteLLM",
-                "openai": "OpenAI",
-            }.get(self.provider, "DashScope")
+            provider_label = "OpenAI" if self.provider == "openai" else "DashScope"
             raise RuntimeError(f"{provider_label} API error: {e}") from e

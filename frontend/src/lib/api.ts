@@ -721,6 +721,15 @@ export const api = {
         return res.data;
     },
 
+    mergeSeriesAssets: async (seriesId: string, sourceAssetId: string, targetAssetId: string, assetType: string) => {
+        const res = await axios.post(`${API_URL}/series/${seriesId}/assets/merge`, {
+            source_asset_id: sourceAssetId,
+            target_asset_id: targetAssetId,
+            asset_type: assetType,
+        });
+        return res.data;
+    },
+
     seriesDeleteAssetVariant: async (seriesId: string, assetId: string, assetType: string, variantId: string) => {
         const res = await axios.post(`${API_URL}/series/${seriesId}/assets/variant/delete`, {
             asset_id: assetId,
@@ -1665,10 +1674,10 @@ export const api = {
     },
 
     // File Import
-    importFilePreview: async (file: File, suggestedEpisodes: number = 3) => {
+    importFilePreview: async (file: File, suggestedEpisodes: number = 1, split: boolean = false) => {
         const formData = new FormData();
         formData.append('file', file);
-        const response = await axios.post(`${API_URL}/series/import/preview?suggested_episodes=${suggestedEpisodes}`, formData, {
+        const response = await axios.post(`${API_URL}/series/import/preview?suggested_episodes=${suggestedEpisodes}&split=${split}`, formData, {
             headers: { 'Content-Type': 'multipart/form-data' },
         });
         return response.data;

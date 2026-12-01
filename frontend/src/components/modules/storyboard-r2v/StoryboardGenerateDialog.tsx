@@ -12,7 +12,7 @@
  *     overlay) so users can switch projects and learn when the other one
  *     finishes via the global ToastContainer.
  */
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Wand2, X, AlertTriangle, ArrowRight, Film, Sparkles } from "lucide-react";
 import { useTranslations } from "next-intl";
@@ -33,7 +33,7 @@ interface StoryboardGenerateDialogProps {
     existingShotCount: number;
     /** Called when the user confirms. Dialog closes immediately; parent
      *  runs the API call in the background with toast feedback. */
-    onConfirm: () => void;
+    onConfirm: (options: { refine: boolean }) => void;
     /** Jump to the Script step (used by the empty-text quick fix link). */
     onJumpToScript?: () => void;
 }
@@ -47,6 +47,7 @@ export default function StoryboardGenerateDialog({
     onJumpToScript,
 }: StoryboardGenerateDialogProps) {
     const t = useTranslations("storyboardGen");
+    const [refine, setRefine] = useState(false);
 
     const text = (project as any)?.original_text ?? project?.originalText ?? "";
     const charsCount = project?.characters?.length ?? 0;
@@ -72,7 +73,7 @@ export default function StoryboardGenerateDialog({
     const handleConfirm = () => {
         if (!allPass) return;
         onClose();
-        onConfirm();
+        onConfirm({ refine });
     };
 
     return (
@@ -175,6 +176,23 @@ export default function StoryboardGenerateDialog({
                                     {t("freshHint")}
                                 </p>
                             )}
+                            {/* Optional per-frame LLM refinement */}
+                            <label className="flex items-start gap-2 rounded-md border border-glass-border px-3 py-2 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    checked={refine}
+                                    onChange={(e) => setRefine(e.target.checked)}
+                                    className="mt-0.5 accent-[var(--primary)]"
+                                />
+                                <span className="min-w-0 flex-1">
+                                    <span className="block text-[0.78125rem] text-foreground">
+                                        {t("refineLabel")}
+                                    </span>
+                                    <span className="block text-[0.6875rem] text-text-muted mt-0.5">
+                                        {t("refineHint")}
+                                    </span>
+                                </span>
+                            </label>
                         </div>
 
                         {/* Footer */}

@@ -85,6 +85,11 @@ from ..playground.api import router as playground_router
 
 app.include_router(playground_router, prefix="/playground")
 
+# Video-extraction subsystem (独立于 AI 生成；见 extraction.py)
+from .extraction import ROUTER as extraction_router
+
+app.include_router(extraction_router)
+
 # Debug: Print OSS configuration at startup
 logger.info(
     f"STARTUP: OSS_ENDPOINT={os.getenv('OSS_ENDPOINT')}, OSS_BUCKET_NAME={os.getenv('OSS_BUCKET_NAME')}, OSS_BASE_PATH={os.getenv('OSS_BASE_PATH')}"
@@ -913,6 +918,48 @@ def delete_series_asset(series_id: str, request: SeriesAssetDeleteRequest):
         raise HTTPException(status_code=404, detail=str(e))
 
 
+class MergeSeriesAssetsRequest(BaseModel):
+    source_asset_id: str
+    target_asset_id: str
+    asset_type: str
+
+
+class RegenerateAllAssetsRequest(BaseModel):
+    preserve_imported: bool = True
+
+
+@app.post("/series/{series_id}/assets/merge")
+def merge_series_assets(series_id: str, request: MergeSeriesAssetsRequest):
+    try:
+        return signed_response(
+            pipeline.merge_series_assets(
+                series_id,
+                request.source_asset_id,
+                request.target_asset_id,
+                request.asset_type,
+            )
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/series/{series_id}/assets/regenerate_all")
+def regenerate_all_series_assets(
+    series_id: str,
+    request: RegenerateAllAssetsRequest,
+    background_tasks: BackgroundTasks,
+):
+    try:
+        task_ids, skipped = pipeline.prepare_regenerate_all_series_assets(
+            series_id, request.preserve_imported
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if task_ids:
+        background_tasks.add_task(pipeline.process_task_ids, task_ids)
+    return {"task_ids": task_ids, "count": len(task_ids), "skipped_imported": skipped}
+
+
 @app.post("/series/{series_id}/assets/variant/delete")
 def delete_series_asset_variant(series_id: str, request: SeriesVariantDeleteRequest):
     try:
@@ -970,6 +1017,13 @@ class CreateSeriesAssetRequest(BaseModel):
     persona: Optional[str] = ""  # characters only — grouping label
     image_url: Optional[str] = None  # optional uploaded master sheet
     voice_id: Optional[str] = None  # characters only — TTS voice binding
+    stage: Optional[str] = None
+    age: Optional[str] = None
+    gender: Optional[str] = None
+    prompt_en: Optional[str] = None
+    clothing: Optional[str] = None
+    role: Optional[str] = None
+    disposition: Optional[str] = None
 
 
 def _new_id(prefix: str) -> str:
@@ -999,6 +1053,13 @@ def create_series_character(series_id: str, request: CreateSeriesAssetRequest):
         persona=request.persona or "",
         voice_id=request.voice_id,
         reference_sheet=ref_sheet,
+        stage=request.stage,
+        age=request.age,
+        gender=request.gender,
+        prompt_en=request.prompt_en or "",
+        clothing=request.clothing,
+        role=request.role or "配角",
+        disposition=request.disposition,
     )
     series.characters.append(char)
     series.updated_at = time.time()
@@ -1285,8 +1346,13 @@ def fork_asset_from_library(script_id: str, request: ForkFromLibraryRequest):
 async def import_file_preview(
     file: UploadFile = File(...),
     suggested_episodes: int = 3,
+    split: bool = False,
 ):
-    """Upload a txt/md file and get LLM episode split preview."""
+    """Upload a txt/md file and get an episode preview.
+
+    Default ``split=False``: the whole file becomes a single episode (no LLM
+    slicing). Pass ``split=true`` to let the LLM divide it into episodes.
+    """
     if suggested_episodes < 1 or suggested_episodes > 50:
         raise HTTPException(status_code=400, detail="建议集数应在 1-50 之间")
     try:
@@ -1295,10 +1361,25 @@ async def import_file_preview(
         if not text.strip():
             raise HTTPException(status_code=400, detail="文件内容为空")
 
-        loop = asyncio.get_event_loop()
-        episodes = await loop.run_in_executor(
-            None, partial(pipeline.import_file_and_split, text, suggested_episodes)
-        )
+        if split:
+            loop = asyncio.get_event_loop()
+            episodes = await loop.run_in_executor(
+                None, partial(pipeline.import_file_and_split, text, suggested_episodes)
+            )
+        else:
+            # One file = one episode. Empty markers make the splitter take the
+            # whole text as a single chunk.
+            stem = os.path.splitext(os.path.basename(file.filename or "第1集"))[0]
+            episodes = [
+                {
+                    "episode_number": 1,
+                    "title": stem or "第1集",
+                    "summary": text.strip()[:100].replace("\n", " "),
+                    "start_marker": "",
+                    "end_marker": "",
+                    "estimated_duration": None,
+                }
+            ]
         # Store text in pipeline cache, return import_id instead of full text
         import_id = str(uuid.uuid4())
         pipeline._import_cache[import_id] = text

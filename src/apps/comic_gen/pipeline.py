@@ -570,15 +570,31 @@ class ComicGenPipeline:
             if existing_script.series_id
             else None
         )
-        new_script = self.script_processor.parse_novel(
-            existing_script.title,
-            text,
-            custom_extraction,
-            world_context=self._world_bible_context(series_obj),
+        task_id = self.task_manager.register(
+            kind="extraction",
+            title=f"提取实体 · {existing_script.title}",
+            project_id=script_id,
         )
-        self._merge_shared_entities(new_script)
-        self._extraction_cache[script_id] = (time.time(), new_script)
-        return new_script
+
+        def _progress(current: int, total: int, message: str) -> None:
+            percent = int(current / total * 100) if total else 0
+            self.task_manager.update(task_id, progress=percent, message=message)
+
+        try:
+            new_script = self.script_processor.parse_novel(
+                existing_script.title,
+                text,
+                custom_extraction,
+                world_context=self._world_bible_context(series_obj),
+                progress_callback=_progress,
+            )
+            self._merge_shared_entities(new_script)
+            self._extraction_cache[script_id] = (time.time(), new_script)
+            self.task_manager.finish(task_id, "completed")
+            return new_script
+        except Exception as exc:
+            self.task_manager.finish(task_id, "failed", error=str(exc))
+            raise
 
     def reparse_project(
         self, script_id: str, text: str, preserve_frames: bool = False
@@ -732,8 +748,17 @@ class ComicGenPipeline:
 
         keys = set()
         name = (getattr(entity, "name", "") or "").strip().lower()
+        stage = (getattr(entity, "stage", "") or "").strip().lower()
         if name:
             keys.add(name)
+        if stage:
+            # Same persona, different stage must NOT collapse into one key.
+            base = _re.split(r"[（(]", name)[0].strip() if name else ""
+            if base:
+                keys.add(f"{base}::{stage}")
+            if name:
+                keys.add(f"{name}::{stage}")
+        elif name:
             base = _re.split(r"[（(]", name)[0].strip()
             if base:
                 keys.add(base)
@@ -860,6 +885,60 @@ class ComicGenPipeline:
                 except Exception:
                     pass
 
+    def _merge_entity_metadata(self, target, source) -> None:
+        """Merge fresh extraction metadata into an existing shared asset.
+
+        Media stays untouched; text/structured fields are refreshed so a
+        re-extraction actually applies new prompts, location_group,
+        object_prompt_en, asset_kind, stage, etc. to existing series assets.
+        """
+        if target is None or source is None:
+            return
+        target.aliases = list(
+            dict.fromkeys(
+                (getattr(target, "aliases", None) or [])
+                + (getattr(source, "aliases", None) or [])
+            )
+        )
+        for attr in (
+            "description",
+            "prompt_en",
+            "object_prompt_en",
+            "context",
+            "location_group",
+            "asset_kind",
+            "material",
+            "color",
+            "scale",
+            "stage",
+            "persona",
+            "disposition",
+            "clothing",
+            "voice_id",
+        ):
+            sv = getattr(source, attr, None)
+            tv = getattr(target, attr, None)
+            if not sv:
+                continue
+            if not tv or (
+                attr in ("description", "prompt_en", "object_prompt_en")
+                and len(str(sv)) > len(str(tv))
+            ):
+                setattr(target, attr, sv)
+        rank = {"主角": 4, "重要配角": 3, "配角": 2, "龙套": 1}
+        if rank.get(str(getattr(source, "role", "") or ""), 0) > rank.get(
+            str(getattr(target, "role", "") or ""), 0
+        ):
+            target.role = source.role
+        for attr in ("age", "gender", "object_count", "time_of_day", "lighting_mood"):
+            if not getattr(target, attr, None) and getattr(source, attr, None):
+                setattr(target, attr, getattr(source, attr))
+        if hasattr(target, "visual_weight"):
+            target.visual_weight = max(
+                getattr(target, "visual_weight", 0) or 0,
+                getattr(source, "visual_weight", 0) or 0,
+            )
+
     def _merge_entity_pools(self, local: List[Any], *shared_pools) -> List[Any]:
         """Layer asset pools by id AND name/alias, so a shared asset whose id
         differs from an episode-local copy (same name) never renders twice."""
@@ -907,6 +986,7 @@ class ComicGenPipeline:
             ),
         )
         drop_map: Dict[str, str] = {}
+        series_dirty = False
         series_id_sets = {
             "characters": {
                 c.id for c in (getattr(series, "characters", []) if series else [])
@@ -935,6 +1015,8 @@ class ComicGenPipeline:
                 )
                 if match is not None and not self._entity_has_media(entity, pool_attr):
                     if match.id in series_id_sets[pool_attr]:
+                        self._merge_entity_metadata(match, entity)
+                        series_dirty = True
                         drop_map[entity.id] = match.id
                         continue
                     # Global match: auto-import its media into this episode so
@@ -951,6 +1033,8 @@ class ComicGenPipeline:
             logger.info(
                 "Reused %d series/global shared assets during extraction", len(drop_map)
             )
+        if series_dirty:
+            self._save_series_data()
         return drop_map
 
     def _world_bible_context(self, series) -> str:
@@ -963,6 +1047,7 @@ class ComicGenPipeline:
         labels = (
             ("era", "时代背景"),
             ("worldview", "世界观"),
+            ("stages", "世界阶段"),
             ("cultivation_realm", "修炼境界"),
             ("geography", "地理/场景"),
             ("factions", "势力/宗门"),
@@ -981,6 +1066,8 @@ class ComicGenPipeline:
             value = wb.get(key)
             if isinstance(value, (list, tuple)):
                 value = "、".join(str(v) for v in value[:20] if v)
+            elif isinstance(value, dict):
+                value = "；".join(f"{k}: {v}" for k, v in value.items() if v)
             if value:
                 parts.append(f"{label}: {value}")
         return "\n".join(parts)[:2500]
@@ -1399,6 +1486,42 @@ class ComicGenPipeline:
             return same_role
         return [c for _, c in scored]
 
+    def collect_location_reference_paths(
+        self, target_scene, pools: List[List[Any]], limit: int = 1
+    ) -> List[str]:
+        """Find a canonical image from the same location_group.
+
+        Used so 春香酒楼 / 春香酒楼前 / 后院 share the same building
+        architecture, signage and palette instead of being generated
+        independently."""
+        group = (getattr(target_scene, "location_group", "") or "").strip().casefold()
+        if not group:
+            return []
+        candidates = []
+        for pool in pools:
+            for scene in pool or []:
+                if getattr(scene, "id", None) == getattr(target_scene, "id", None):
+                    continue
+                scene_group = (
+                    (getattr(scene, "location_group", "") or "").strip().casefold()
+                )
+                if scene_group != group:
+                    continue
+                url = self._asset_primary_image_url(scene, "scene")
+                if not url:
+                    continue
+                is_base = (getattr(scene, "name", "") or "").strip().casefold() == group
+                candidates.append(
+                    (1 if is_base else 0, getattr(scene, "visual_weight", 3) or 3, url)
+                )
+        candidates.sort(key=lambda item: (-item[0], -item[1]))
+        paths = []
+        for _, _, url in candidates[:limit]:
+            path = self._localize_style_reference(url)
+            if path:
+                paths.append(path)
+        return paths
+
     def collect_style_reference_paths(
         self,
         pools: List[List[Any]],
@@ -1553,6 +1676,10 @@ class ComicGenPipeline:
                     asset_is_series_level = True
         if not target_asset:
             raise ValueError(f"{asset_type.capitalize()} {asset_id} not found")
+        if getattr(target_asset, "locked", False):
+            raise ValueError(
+                f"{asset_type.capitalize()} {asset_id} is locked; unlock it before generating"
+            )
 
         target_asset.status = GenerationStatus.PROCESSING
         self._save_data()
@@ -1613,6 +1740,37 @@ class ComicGenPipeline:
                 asset_id,
             )
 
+        location_refs = []
+        if asset_type == "scene":
+            location_refs = self.collect_location_reference_paths(
+                target_asset,
+                [
+                    script.scenes,
+                    getattr(series_obj, "scenes", []) or [],
+                    list(self.library_store.scenes),
+                ],
+            )
+            if location_refs:
+                effective_positive_prompt = (
+                    f"{effective_positive_prompt}, same building and location as "
+                    "the reference image, different camera view, consistent "
+                    "architecture, signage and colors"
+                    if effective_positive_prompt
+                    else "same building and location as the reference image, "
+                    "different camera view, consistent architecture, signage and colors"
+                )
+                effective_negative_prompt = (
+                    f"{effective_negative_prompt}, different building, "
+                    "mismatched architecture, different signage"
+                    if effective_negative_prompt
+                    else "different building, mismatched architecture, different signage"
+                )
+                logger.info(
+                    "Using %d location reference image(s) for scene %s",
+                    len(location_refs),
+                    asset_id,
+                )
+
         world_anchors = self._world_bible_asset_anchors(series_obj)
         if world_anchors:
             effective_positive_prompt = (
@@ -1664,6 +1822,7 @@ class ComicGenPipeline:
                     model_name=t2i_model,
                     size=effective_size,
                     reference_image_paths=style_refs,
+                    location_reference_paths=location_refs,
                 )
             elif asset_type == "prop":
                 self.asset_generator.generate_prop(
@@ -1742,6 +1901,10 @@ class ComicGenPipeline:
                     asset_is_series_level = True
         if not target_asset:
             raise ValueError(f"{asset_type.capitalize()} {asset_id} not found")
+        if getattr(target_asset, "locked", False):
+            raise ValueError(
+                f"{asset_type.capitalize()} {asset_id} is locked; unlock it before generating"
+            )
 
         target_asset.status = GenerationStatus.PROCESSING
         if asset_is_series_level:
@@ -1899,6 +2062,27 @@ class ComicGenPipeline:
                 "matching rendering, color grading, lighting and detail level"
             )
 
+        location_refs = []
+        if asset_type == "scene" and style_target is not None:
+            location_refs = self.collect_location_reference_paths(
+                style_target, [series.scenes, list(self.library_store.scenes)]
+            )
+            if location_refs:
+                positive_prompt = (
+                    f"{positive_prompt}, same building and location as the "
+                    "reference image, different camera view, consistent "
+                    "architecture, signage and colors"
+                    if positive_prompt
+                    else "same building and location as the reference image, "
+                    "different camera view, consistent architecture, signage and colors"
+                )
+                negative_prompt = (
+                    f"{negative_prompt}, different building, mismatched "
+                    "architecture, different signage"
+                    if negative_prompt
+                    else "different building, mismatched architecture, different signage"
+                )
+
         world_anchors = self._world_bible_asset_anchors(series)
         if world_anchors:
             positive_prompt = (
@@ -1945,6 +2129,7 @@ class ComicGenPipeline:
                 model_name=t2i_model,
                 size=effective_size,
                 reference_image_paths=style_refs,
+                location_reference_paths=location_refs,
             )
         elif asset_type == "prop":
             target = next((p for p in series.props if p.id == asset_id), None)
@@ -2728,6 +2913,31 @@ class ComicGenPipeline:
                 status=GenerationStatus.PENDING,
             )
             new_frames.append(frame)
+
+        # Mark asset names for their first appearance. These are burned into
+        # storyboard images and R2V videos as calligraphy name plates.
+        seen_chars, seen_scenes, seen_props = set(), set(), set()
+        for frame in new_frames:
+            labels = []
+            scene_obj = next((s for s in all_scenes if s.id == frame.scene_id), None)
+            if frame.scene_id and frame.scene_id not in seen_scenes and scene_obj:
+                labels.append({"type": "scene", "name": scene_obj.name})
+                seen_scenes.add(frame.scene_id)
+            for char_id in frame.character_ids:
+                if char_id in seen_chars:
+                    continue
+                char_obj = next((c for c in all_characters if c.id == char_id), None)
+                if char_obj:
+                    labels.append({"type": "character", "name": char_obj.name})
+                    seen_chars.add(char_id)
+            for prop_id in frame.prop_ids:
+                if prop_id in seen_props:
+                    continue
+                prop_obj = next((p for p in all_props if p.id == prop_id), None)
+                if prop_obj:
+                    labels.append({"type": "prop", "name": prop_obj.name})
+                    seen_props.add(prop_id)
+            frame.asset_labels = labels[:6]
 
         # Replace existing frames with new ones
         script.frames = new_frames
@@ -5153,6 +5363,23 @@ class ComicGenPipeline:
                     on_provider_ids=_capture_provider_ids,
                 )
 
+            # R2V videos have no baked first frame; burn first-appearance
+            # calligraphy name plates into the shot. I2V already inherits them
+            # from the labeled storyboard image.
+            if getattr(task, "generation_mode", "") == "r2v" and getattr(
+                task, "frame_id", None
+            ):
+                try:
+                    from .asset_labels import overlay_video_labels
+
+                    frame_obj = next(
+                        (f for f in script.frames if f.id == task.frame_id), None
+                    )
+                    if frame_obj and getattr(frame_obj, "asset_labels", None):
+                        overlay_video_labels(output_path, frame_obj.asset_labels)
+                except Exception as exc:
+                    logger.warning("Asset label overlay failed: %s", exc)
+
             task.video_url = os.path.relpath(output_path, "output")
             self.task_manager.checkpoint(task_id)
             task.status = "completed"
@@ -7128,6 +7355,241 @@ class ComicGenPipeline:
             self._save_series_data_unlocked()
             return series
 
+    def merge_series_assets(
+        self, series_id: str, source_id: str, target_id: str, asset_type: str
+    ) -> Series:
+        """Merge a series asset into another (media + metadata), then remove source."""
+        if source_id == target_id:
+            raise ValueError("Cannot merge an asset into itself")
+        with self._save_lock:
+            from .models import AssetUnit, ImageAsset
+
+            series, source = self._find_series_asset(series_id, source_id, asset_type)
+            _, target = self._find_series_asset(series_id, target_id, asset_type)
+            pool_attr = {"character": "characters", "scene": "scenes", "prop": "props"}[
+                asset_type
+            ]
+            if asset_type == "character":
+                src = source.reference_sheet or AssetUnit()
+                tgt = target.reference_sheet or AssetUnit()
+                urls = {v.url for v in tgt.image_variants}
+                for v in src.image_variants:
+                    if v.url not in urls:
+                        tgt.image_variants.append(v)
+                        urls.add(v.url)
+                if not tgt.selected_image_id and tgt.image_variants:
+                    tgt.selected_image_id = tgt.image_variants[0].id
+                target.reference_sheet = tgt
+                rank = {"主角": 4, "重要配角": 3, "配角": 2, "龙套": 1}
+                if rank.get(str(source.role or ""), 0) > rank.get(
+                    str(target.role or ""), 0
+                ):
+                    target.role = source.role
+                for attr in (
+                    "stage",
+                    "persona",
+                    "disposition",
+                    "age",
+                    "gender",
+                    "clothing",
+                    "voice_id",
+                    "image_url",
+                    "avatar_url",
+                    "full_body_image_url",
+                    "three_view_image_url",
+                    "headshot_image_url",
+                    "full_body",
+                    "three_views",
+                    "head_shot",
+                    "full_body_asset",
+                    "three_view_asset",
+                    "headshot_asset",
+                ):
+                    if not getattr(target, attr, None) and getattr(source, attr, None):
+                        setattr(target, attr, getattr(source, attr))
+                if hasattr(target, "visual_weight"):
+                    target.visual_weight = max(
+                        target.visual_weight or 0, source.visual_weight or 0
+                    )
+            else:
+                src = source.image_asset or ImageAsset()
+                tgt = target.image_asset or ImageAsset()
+                urls = {v.url for v in tgt.variants}
+                for v in src.variants:
+                    if v.url not in urls:
+                        tgt.variants.append(v)
+                        urls.add(v.url)
+                if not tgt.selected_id and tgt.variants:
+                    tgt.selected_id = tgt.variants[0].id
+                target.image_asset = tgt
+                if asset_type == "scene":
+                    extra_fields = (
+                        "location_group",
+                        "context",
+                        "time_of_day",
+                        "lighting_mood",
+                    )
+                else:
+                    extra_fields = (
+                        "object_prompt_en",
+                        "context",
+                        "asset_kind",
+                        "object_count",
+                        "material",
+                        "color",
+                        "scale",
+                    )
+                for attr in extra_fields:
+                    if not getattr(target, attr, None) and getattr(source, attr, None):
+                        setattr(target, attr, getattr(source, attr))
+                target.video_assets = list(target.video_assets or []) + [
+                    v
+                    for v in (source.video_assets or [])
+                    if v.id not in {x.id for x in (target.video_assets or [])}
+                ]
+                if hasattr(target, "visual_weight"):
+                    target.visual_weight = max(
+                        target.visual_weight or 0, source.visual_weight or 0
+                    )
+
+            target.aliases = list(
+                dict.fromkeys((target.aliases or []) + (source.aliases or []))
+            )
+            for attr in ("description", "prompt_en"):
+                if len(str(getattr(source, attr) or "")) > len(
+                    str(getattr(target, attr) or "")
+                ):
+                    setattr(target, attr, getattr(source, attr))
+            if not target.locked:
+                target.locked = source.locked
+            if not target.starred:
+                target.starred = source.starred
+
+            setattr(
+                series,
+                pool_attr,
+                [x for x in getattr(series, pool_attr) if x.id != source_id],
+            )
+            for episode_id in series.episode_ids:
+                episode = self.scripts.get(episode_id)
+                if not episode:
+                    continue
+                for frame in episode.frames or []:
+                    if frame.scene_id == source_id:
+                        frame.scene_id = target_id
+                    frame.character_ids = [
+                        target_id if x == source_id else x
+                        for x in (frame.character_ids or [])
+                    ]
+                    frame.prop_ids = [
+                        target_id if x == source_id else x
+                        for x in (frame.prop_ids or [])
+                    ]
+            series.updated_at = time.time()
+            self._save_series_data_unlocked()
+            self._save_data()
+            return series
+
+    def _series_asset_media_urls(self, asset, asset_type: str) -> set:
+        urls = set()
+        if asset_type == "character":
+            rs = getattr(asset, "reference_sheet", None)
+            for v in getattr(rs, "image_variants", None) or []:
+                if getattr(v, "url", None):
+                    urls.add(v.url)
+            for attr in (
+                "image_url",
+                "avatar_url",
+                "full_body_image_url",
+                "three_view_image_url",
+                "headshot_image_url",
+            ):
+                u = getattr(asset, attr, None)
+                if u:
+                    urls.add(u)
+        else:
+            ia = getattr(asset, "image_asset", None)
+            for v in getattr(ia, "variants", None) or []:
+                if getattr(v, "url", None):
+                    urls.add(v.url)
+            u = getattr(asset, "image_url", None)
+            if u:
+                urls.add(u)
+        return urls
+
+    def _clear_series_asset_media(self, asset, asset_type: str) -> None:
+        from .models import AssetUnit, ImageAsset
+
+        urls = self._series_asset_media_urls(asset, asset_type)
+        if asset_type == "character":
+            asset.reference_sheet = AssetUnit()
+            self._clear_character_media_fallbacks(asset)
+        else:
+            asset.image_asset = ImageAsset()
+            asset.image_url = None
+        for url in urls:
+            if not url or url.startswith("uploads/"):
+                continue
+            path = os.path.join("output", url.lstrip("/"))
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except Exception:
+                logger.warning("Failed to remove old asset image %s", path)
+
+    def prepare_regenerate_all_series_assets(
+        self, series_id: str, preserve_imported: bool = True
+    ) -> tuple:
+        """Clear generated media (keep imported uploads) and queue generation
+        for every remaining asset in the series."""
+        series = self.series_store.get(series_id)
+        if not series:
+            raise ValueError("Series not found")
+        task_ids = []
+        skipped = 0
+        with self._save_lock:
+            for asset_type, pool_attr in (
+                ("character", "characters"),
+                ("scene", "scenes"),
+                ("prop", "props"),
+            ):
+                for asset in list(getattr(series, pool_attr) or []):
+                    urls = self._series_asset_media_urls(asset, asset_type)
+                    imported = any(u.startswith("uploads/") for u in urls)
+                    if preserve_imported and imported:
+                        asset.locked = True
+                        skipped += 1
+                        continue
+                    if getattr(asset, "locked", False):
+                        asset.locked = False
+                    self._clear_series_asset_media(asset, asset_type)
+                    generation_type = (
+                        "reference_sheet" if asset_type == "character" else "all"
+                    )
+                    _, task_id = self.generate_series_asset(
+                        series_id,
+                        asset.id,
+                        asset_type,
+                        generation_type=generation_type,
+                    )
+                    task_ids.append(task_id)
+            series.updated_at = time.time()
+            self._save_series_data_unlocked()
+            self._save_data()
+        logger.info(
+            "Prepared %d asset regenerations (skipped %d imported)",
+            len(task_ids),
+            skipped,
+        )
+        return task_ids, skipped
+
+    def process_task_ids(self, task_ids: list) -> None:
+        for task_id in task_ids:
+            try:
+                self.process_asset_generation_task(task_id)
+            except Exception:
+                logger.exception("Asset task %s failed", task_id)
+
     def delete_series_asset_variant(
         self, series_id: str, asset_id: str, asset_type: str, variant_id: str
     ) -> Series:
@@ -7176,6 +7638,10 @@ class ComicGenPipeline:
 
         with self._save_lock:
             series, target = self._find_series_asset(series_id, asset_id, asset_type)
+            if getattr(target, "locked", False):
+                raise ValueError(
+                    f"{asset_type.capitalize()} {asset_id} is locked; unlock it before generating"
+                )
             variant_id = str(uuid.uuid4())
             subdir = {"character": "characters", "scene": "scenes", "prop": "props"}[
                 asset_type
@@ -7285,6 +7751,19 @@ class ComicGenPipeline:
         series = self.series_store.get(series_id)
         if not series:
             raise ValueError("Series not found")
+
+        asset_pool = (
+            series.characters
+            if asset_type == "character"
+            else series.scenes
+            if asset_type == "scene"
+            else series.props
+        )
+        locked_target = next((a for a in asset_pool if a.id == asset_id), None)
+        if locked_target is not None and getattr(locked_target, "locked", False):
+            raise ValueError(
+                f"{asset_type.capitalize()} {asset_id} is locked; unlock it before generating"
+            )
 
         t2i_model = model_name or series.model_settings.t2i_model
 

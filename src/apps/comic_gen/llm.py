@@ -20,6 +20,20 @@ def _strip_markdown_json(content: str) -> str:
     return content.strip()
 
 
+def _parse_llm_json(content: str) -> dict:
+    """Parse JSON from an LLM response, tolerating common model errors."""
+    text = _strip_markdown_json(content or "")
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start : end + 1]
+    # Remove // comments (keep http:// inside strings).
+    text = re.sub(r"(?<!:)//[^\n]*", "", text)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    # Remove trailing commas before } or ].
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+    return json.loads(text)
+
+
 class PolishError(Exception):
     """提示词润色失败的结构化异常。
     旧实现遇到任何问题都静默返回原文（fallback），导致前端无法判断
@@ -277,7 +291,10 @@ DEFAULT_ENTITY_EXTRACTION_PROMPT = """
 - **角色定位 role**：主角（贯穿全篇的核心人物，如韩立）/ 重要配角（反复出现、有名字、推动剧情）/ 配角 / 龙套（村民甲、路人等一次性角色）。
   并按 role 设置 visual_weight：主角 5、重要配角 4、配角 3、龙套 1-2。
 - **长期气质 disposition**：根据文本判断角色的长期气质/面相倾向，如 和蔼、温和、刚正、威严、阴险、冷酷、狡黠、木讷、普通。只写长期气质，不要写临时表情（悲伤/愤怒/大笑）。主角的亲人/长辈（如韩母）应偏向和蔼/温和；魔道/反派偏向阴险/冷酷；无法判断时填 "普通"。
+- **阶段 stage**：角色所处的年龄/人生阶段：少年 | 青年 | 成年 | 老年 | 特殊造型。同一角色的不同阶段必须创建为**多条角色条目**，name 用「名字（阶段）」区分，persona 都填同一个本名（如「韩立（少年）」和「韩立（成年）」的 persona 都是「韩立」）。不要用一个条目混多个阶段。**只有文本明确出现年龄变化、多年后、换装/阶段跃迁时才拆分阶段；同一人物在同一时间段只保留一个条目，禁止仅凭猜测创建成年/少年版本。**
 - **prompt_en**：为每个角色/场景/道具额外输出一条英文图像生成提示词，保留专名音译，用通用英文服饰/器物词，不要把中文整段翻译成句子。
+- **视觉 prompt 与上下文分开**：`prompt_en` 只写视觉本身（场景=建筑/材质/光线/氛围；道具=物体材质/形制/装饰），不要写人物、剧情、用途、周围房间/家具/容器；这些写进 `context`。场景还要输出 `location_group`（同一地点的内景/外景/后院共用，如「春香酒楼」）；道具还要输出 `object_prompt_en`（只描述物体本身）。
+- **道具结构化字段**：必须输出 `asset_kind`（武器/家具/容器/书籍/药物/食物/交通工具/衣物/工具/其他）、`object_count`（通常 1）、`material`、`color`、`scale`。生成时会用这些字段约束数量、材质和类型。
 
 严格按以下结构输出合法 JSON：
 {
@@ -288,12 +305,14 @@ DEFAULT_ENTITY_EXTRACTION_PROMPT = """
             "aliases": ["别名/化名/昵称，如 '厉飞雨'、'二愣子'"],
             "role": "主角 | 重要配角 | 配角 | 龙套",
             "disposition": "和蔼 | 温和 | 刚正 | 威严 | 阴险 | 冷酷 | 狡黠 | 木讷 | 普通",
+            "stage": "少年 | 青年 | 成年 | 老年 | 特殊造型",
+            "persona": "同一角色的分组名（不同阶段/服装共用，如 '韩立'）",
             "prompt_en": "英文图像提示词：外观/服装/发型/材质，40-80词，逗号分隔，不要解释",
             "description": "外观描述（发型、眼睛、体型、显著特征）。不要包含具体的面部表情（如 悲伤、愤怒）或临时动作（如 奔跑、哭泣）。聚焦于长期固定的外形特征。",
             "age": "年龄估计（如 '25'）",
             "gender": "性别",
             "clothing": "默认服装描述。若某角色服装有显著变化（如 从便装换成婚纱），为每个服装变体单独创建一个角色条目，并取一个有区分度的名字（如 '名字 (服装)'）。",
-            "visual_weight": 5  // 1-5 重要度
+            "visual_weight": 5
         }
     ],
     "scenes": [
@@ -301,7 +320,9 @@ DEFAULT_ENTITY_EXTRACTION_PROMPT = """
             "id": "scene_001",
             "name": "地点正名（如 '咖啡店'、'古代遗迹'）",
             "aliases": ["场景别称"],
-            "prompt_en": "场景英文图像提示词：建筑/材质/光线/氛围，40-80词",
+            "prompt_en": "场景英文图像提示词：建筑/材质/光线/氛围，40-80词，不含人物/剧情",
+            "location_group": "同一地点的分组名（如 春香酒楼，内景/外景/后院共用）",
+            "context": "该场景在剧本中的用途/出现方式，仅用于理解，不进入图像 prompt",
             "description": "外观描述（光线、氛围、关键元素）",
             "visual_weight": 3
         }
@@ -312,6 +333,13 @@ DEFAULT_ENTITY_EXTRACTION_PROMPT = """
             "name": "道具名",
             "aliases": ["道具别称"],
             "prompt_en": "道具英文图像提示词：材质/形制/装饰，30-60词",
+            "object_prompt_en": "只描述物体本身的英文 prompt：形状/材质/颜色/装饰，不含人物/房间/家具/使用场景",
+            "context": "该道具在剧本中的用途/出现方式，仅用于理解，不进入图像 prompt",
+            "asset_kind": "武器 | 家具 | 容器 | 书籍 | 药物 | 食物 | 交通工具 | 衣物 | 工具 | 其他",
+            "object_count": 1,
+            "material": "主要材质（如 木、铁、布、瓷）",
+            "color": "主色/配色",
+            "scale": "尺寸/体量（如 半人高、巴掌大）",
             "description": "外观描述"
         }
     ]
@@ -375,6 +403,7 @@ DEFAULT_STORYBOARD_EXTRACTION_PROMPT = """# 角色
 9. **对白完整性（硬性）**: 原文中的每一句对白都必须完整出现在某一帧的 `dialogue` 中，不得合并、省略、改写或摘要；多人对话按说话人拆帧也要全部保留。宁可增加帧数，也不能丢台词。
 10. **情节完整性（硬性）**: 不得跳过任何情节、动作或场景转换；按原文顺序覆盖全部内容。禁止“概要式分镜”。
 11. **细节保留（硬性）**: 保留原文中明确出现的关键动作、物品、神态、环境与因果细节，不得用“发生战斗”“众人交谈”等概括词替代。
+12. **角色阶段（硬性）**: 如果同一角色存在多个阶段条目（如「韩立（少年）」「韩立（成年）」），必须根据本段文本的年龄/时间描述选择对应阶段，`character_ref_names` 使用完整阶段名，禁止跨阶段混用。
 
 # 剧本格式说明
 - **场景标题行**: `1-1 地点名称 [时间] [内/外]`
@@ -448,12 +477,98 @@ class ScriptProcessor:
     def is_configured(self):
         return self.llm.is_configured
 
+    def _split_extraction_chunks(self, text: str, max_chars: int = 2000) -> list:
+        chunks, buf = [], ""
+        for line in (text or "").splitlines(keepends=True):
+            if buf and len(buf) + len(line) > max_chars:
+                chunks.append(buf)
+                buf = ""
+            buf += line
+        if buf.strip():
+            chunks.append(buf)
+        return chunks or [text or ""]
+
+    def _extraction_cache_path(self, chunk: str, prompt: str) -> str:
+        import hashlib
+
+        key = hashlib.sha256(f"v1\n{chunk}\n--PROMPT--\n{prompt}".encode()).hexdigest()
+        return os.path.join("data", "extraction_cache", f"{key}.json")
+
+    def _load_cached_extraction(self, chunk: str, prompt: str):
+        path = self._extraction_cache_path(chunk, prompt)
+        if not os.path.exists(path):
+            return None
+        try:
+            return json.load(open(path, encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _save_cached_extraction(self, chunk: str, prompt: str, data) -> None:
+        path = self._extraction_cache_path(chunk, prompt)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _merge_entity_results(self, results: list) -> dict:
+        merged = {"characters": [], "scenes": [], "props": []}
+        role_rank = {"主角": 4, "重要配角": 3, "配角": 2, "龙套": 1}
+
+        def keys(item):
+            values = {str(item.get("name") or "").strip().casefold()}
+            values.update(
+                str(a).strip().casefold() for a in (item.get("aliases") or [])
+            )
+            return {v for v in values if v}
+
+        for idx, data in enumerate(results):
+            prefix = f"c{idx}_"
+            for kind in merged:
+                for item in data.get(kind, []) or []:
+                    if item.get("id"):
+                        item["id"] = prefix + str(item["id"])
+                    if kind == "characters" and item.get("base_character_id"):
+                        item["base_character_id"] = prefix + str(
+                            item["base_character_id"]
+                        )
+                    item_keys = keys(item)
+                    match = next((m for m in merged[kind] if item_keys & keys(m)), None)
+                    if match is None:
+                        merged[kind].append(item)
+                        continue
+                    match["aliases"] = list(
+                        dict.fromkeys(
+                            (match.get("aliases") or []) + (item.get("aliases") or [])
+                        )
+                    )
+                    for field in ("description", "prompt_en"):
+                        if len(str(item.get(field) or "")) > len(
+                            str(match.get(field) or "")
+                        ):
+                            match[field] = item.get(field)
+                    if role_rank.get(str(item.get("role") or ""), 0) > role_rank.get(
+                        str(match.get("role") or ""), 0
+                    ):
+                        match["role"] = item.get("role")
+                    for field in (
+                        "age",
+                        "gender",
+                        "clothing",
+                        "disposition",
+                        "visual_weight",
+                    ):
+                        if not match.get(field) and item.get(field):
+                            match[field] = item.get(field)
+        return merged
+
     def parse_novel(
         self,
         title: str,
         text: str,
         custom_extraction_prompt: str = "",
         world_context: str = "",
+        progress_callback=None,
     ) -> Script:
         """
         Parses the raw novel text into a structured Script object using an LLM.
@@ -470,6 +585,59 @@ class ScriptProcessor:
                 "LLM API Key 未配置。请在 API 配置中设置对应的 API Key 后重试。"
             )
 
+        chunks = self._split_extraction_chunks(text)
+        if len(chunks) > 1:
+            results = []
+            for idx, chunk in enumerate(chunks):
+                chunk_prompt = self._construct_prompt(chunk, custom_extraction_prompt)
+                if world_context.strip():
+                    chunk_prompt += (
+                        "\n\n# 世界观设定（必须严格遵循，角色/场景/道具需符合以下时代、服饰、建筑与视觉锚点）\n"
+                        f"{world_context.strip()}"
+                    )
+                if progress_callback:
+                    progress_callback(
+                        idx, len(chunks), f"第 {idx + 1}/{len(chunks)} 块"
+                    )
+                cached = self._load_cached_extraction(chunk, chunk_prompt)
+                if cached is not None:
+                    results.append(cached)
+                    if progress_callback:
+                        progress_callback(
+                            idx + 1, len(chunks), f"完成 {idx + 1}/{len(chunks)} 块"
+                        )
+                    continue
+                last_error = None
+                for attempt in range(2):
+                    try:
+                        content = self.llm.chat(
+                            messages=[{"role": "user", "content": chunk_prompt}],
+                        )
+                        data = _parse_llm_json(content)
+                        self._save_cached_extraction(chunk, chunk_prompt, data)
+                        results.append(data)
+                        last_error = None
+                        break
+                    except Exception as e:
+                        last_error = e
+                        logger.warning(
+                            "Entity extraction chunk %d/%d attempt %d failed: %s",
+                            idx + 1,
+                            len(chunks),
+                            attempt + 1,
+                            e,
+                        )
+                if last_error is not None:
+                    raise RuntimeError(
+                        f"剧本分块解析失败（第{idx + 1}/{len(chunks)}块）: {last_error}"
+                    )
+                if progress_callback:
+                    progress_callback(
+                        idx + 1, len(chunks), f"完成 {idx + 1}/{len(chunks)} 块"
+                    )
+            merged = self._merge_entity_results(results)
+            return self._create_script_from_data(title, text, merged)
+
         prompt = self._construct_prompt(text, custom_extraction_prompt)
         if world_context.strip():
             prompt += (
@@ -477,6 +645,8 @@ class ScriptProcessor:
                 f"{world_context.strip()}"
             )
 
+        if progress_callback:
+            progress_callback(0, 1, "提取中")
         try:
             content = self.llm.chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -484,7 +654,9 @@ class ScriptProcessor:
             logger.debug(f"LLM Response Content:\n{content}")
 
             content = _strip_markdown_json(content)
-            data = json.loads(content)
+            data = _parse_llm_json(content)
+            if progress_callback:
+                progress_callback(1, 1, "完成")
             return self._create_script_from_data(title, text, data)
 
         except json.JSONDecodeError as e:
@@ -521,6 +693,8 @@ class ScriptProcessor:
                 aliases=_clean_aliases(char_data.get("aliases")),
                 role=(str(char_data.get("role") or "配角").strip() or "配角"),
                 disposition=(str(char_data.get("disposition") or "").strip() or None),
+                stage=(str(char_data.get("stage") or "").strip() or None),
+                persona=(str(char_data.get("persona") or "").strip() or ""),
                 prompt_en=(char_data.get("prompt_en") or ""),
                 description=char_data.get("description", ""),
                 age=char_data.get("age"),
@@ -554,6 +728,10 @@ class ScriptProcessor:
                     name=scene_data.get("name", "Unknown"),
                     aliases=_clean_aliases(scene_data.get("aliases")),
                     prompt_en=(scene_data.get("prompt_en") or ""),
+                    location_group=(
+                        str(scene_data.get("location_group") or "").strip() or None
+                    ),
+                    context=(str(scene_data.get("context") or "").strip() or None),
                     description=scene_data.get("description", ""),
                     time_of_day=scene_data.get("time_of_day"),
                     lighting_mood=scene_data.get("lighting_mood"),
@@ -575,6 +753,16 @@ class ScriptProcessor:
                     name=prop_data.get("name", "Unknown"),
                     aliases=_clean_aliases(prop_data.get("aliases")),
                     prompt_en=(prop_data.get("prompt_en") or ""),
+                    object_prompt_en=(
+                        str(prop_data.get("object_prompt_en") or "").strip()
+                        or str(prop_data.get("prompt_en") or "")
+                    ),
+                    context=(str(prop_data.get("context") or "").strip() or None),
+                    asset_kind=(str(prop_data.get("asset_kind") or "").strip() or None),
+                    object_count=int(prop_data.get("object_count") or 1),
+                    material=(str(prop_data.get("material") or "").strip() or None),
+                    color=(str(prop_data.get("color") or "").strip() or None),
+                    scale=(str(prop_data.get("scale") or "").strip() or None),
                     description=prop_data.get("description", ""),
                     status=GenerationStatus.PENDING,
                 )

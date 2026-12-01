@@ -484,7 +484,7 @@ export default function StoryboardR2V() {
         }
     }, [currentProject, updateProject]);
 
-    const handleSmartGenerate = useCallback(async () => {
+    const handleSmartGenerate = useCallback(async (options?: { refine?: boolean }) => {
         if (!currentProject?.id) return;
         const projectId = currentProject.id;
         const scriptText = (currentProject as any).originalText || (currentProject as any).original_text || "";
@@ -506,8 +506,8 @@ export default function StoryboardR2V() {
                 setShots(updated.frames.map((frame: any) => frameToShotNode(frame, videoTasks, defaultMode)));
             }
 
-            // Phase 2: batch refine (SSE)
-            if (newFrameCount > 0) {
+            // Phase 2: batch refine (SSE) — optional, skipped by default
+            if (newFrameCount > 0 && options?.refine) {
                 setBannerState("phase2");
                 setRefineProgress({ current: 0, total: newFrameCount });
                 await api.refineBatchFrames(projectId, (event: RefineSSEEvent) => {
